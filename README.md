@@ -1,4 +1,7 @@
-# lunartail
+# Lunartail
+
+<img width="2480" height="2480" alt="lunartailLogo" src="https://github.com/user-attachments/assets/78cefe84-2289-4571-a396-ca00546ebd07" />
+
 ## A small GTK4/libadwaita launcher for [Mocktail](https://github.com/komaruworld/mocktail) (Rust, under 1 MB).
 
 Pages: **Play**, **Plugins**, **Settings**, **Advanced**.
