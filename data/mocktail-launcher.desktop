@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Mocktail Launcher
+Comment=Launch Mocktail with plugins and settings
+Exec=mocktail-launcher
+Icon=applications-games
+Categories=Game;
+Terminal=false
