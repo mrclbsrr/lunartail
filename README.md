@@ -21,8 +21,8 @@ Run `./install.sh`. It detects your distro, installs the dependencies (GTK 4, li
 | Ubuntu 26.04 | apt | Mocktail's APT repository (asks first) |
 | Fedora 44+ | dnf | Mocktail's DNF repository (asks first) |
 | Other Debian/Ubuntu/Fedora releases | apt or dnf | not automated, see Mocktail's releases page |
-| Anything else | install them yourself | install it yourself |
-> sorry, ill work on something for all distros later
+| Anything else | X | https://github.com/komaruworld/mocktail |
+> sorry, working on appimage rn, idk when it will be done
 
 `MOCKTAIL_PKG=<name> ./install.sh` picks another package (`mocktail-bin` or `mocktail` on the AUR, `mocktail-nightly` on Ubuntu/Fedora). `--no-mocktail` skips Mocktail.
 
