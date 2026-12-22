@@ -1,5 +1,5 @@
 # lunartail
-## A small GTK4/libadwaita launcher for Mocktail (Rust, under 1 MB).
+## A small GTK4/libadwaita launcher for [Mocktail](https://github.com/komaruworld/mocktail) (Rust, under 1 MB).
 
 Pages: **Play**, **Plugins**, **Settings**, **Advanced**.
 
