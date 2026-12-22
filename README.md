@@ -31,7 +31,7 @@ The launcher expects a native Mocktail (config in `~/.config/mocktail`). The Fla
 
 ## Plugins
 
-its literally just the sabe as cordial
+its literally just the same as cordial
 
 ## Notes
 
