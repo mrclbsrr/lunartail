@@ -1,276 +1,301 @@
-//! Plugins: manifest loading, permissions, and the bubblewrap sandbox.
+//! Cordial-compatible plugin discovery, profile grants, and Deno execution.
 //!
-//! Every plugin hook runs inside `bwrap` with:
-//!   - no network, unless the user granted "network"
-//!   - no access to your home folder, display, sound, or any other process
-//!   - a read-only copy of the system's /usr, and the plugin's own folder (read-only)
-//!   - one private writable folder (/data), which is also its HOME
-//!   - Mocktail's config folder only if granted ("config_read" / "config_write")
-//! If bubblewrap is missing, plugins are NOT run (fail closed).
+//! Discovers plugins from Cordial's plugin directories, reads/writes per-profile
+//! `plugin-grants.json`, and runs entry modules under `deno` (preferring `PATH`
+//! over Cordial's downloaded Deno binary). Data-only plugins without an `entry`
+//! are recognized without spawning a process.
 
-use std::fs::{self, OpenOptions};
-use std::os::unix::fs::PermissionsExt;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{self, LauncherCfg};
 
-pub const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// (id, title, explanation)
-pub const KNOWN_PERMS: &[(&str, &str, &str)] = &[
-    (
-        "network",
-        "Network access",
-        "Lets the plugin reach the internet and your local network.",
-    ),
-    (
-        "config_read",
-        "Read Mocktail's config",
-        "Read-only view of your Mocktail config folder.",
-    ),
-    (
-        "config_write",
-        "Change Mocktail's config",
-        "Read and write your Mocktail config. A bad edit can stop Mocktail from starting.",
-    ),
-];
-
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Manifest {
     pub id: String,
     pub name: String,
     #[serde(default)]
     pub description: String,
-    /// Executable path, relative to the plugin folder.
-    pub exec: String,
-    /// Any of: "pre_launch", "post_exit".
+    /// Relative TypeScript/JavaScript entry module (optional for data-only plugins).
     #[serde(default)]
-    pub hooks: Vec<String>,
-    /// Permissions the plugin asks for. Nothing is granted automatically.
+    pub entry: Option<String>,
+    /// Capabilities declared by the plugin.
     #[serde(default)]
-    pub permissions: Vec<String>,
+    pub capabilities: Vec<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Plugin {
     pub manifest: Manifest,
     pub dir: PathBuf,
+    pub from_flatpak: bool,
 }
 
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
-        && id
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    && id
+    .chars()
+    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+pub fn cordial_data_dirs() -> Vec<(PathBuf, bool)> {
+    let home = model::home();
+    let xdg_data = std::env::var_os("XDG_DATA_HOME")
+    .filter(|v| !v.is_empty())
+    .map(PathBuf::from)
+    .unwrap_or_else(|| home.join(".local/share"));
+
+    let mut dirs = vec![(xdg_data.join("cordial"), false)];
+    let flatpak = home.join(".var/app/io.github.luohoa97.Cordial/data/cordial");
+    if flatpak.is_dir() && flatpak != dirs[0].0 {
+        dirs.push((flatpak, true));
+    }
+    dirs
+}
+
+pub fn plugins_dirs() -> Vec<(PathBuf, bool)> {
+    cordial_data_dirs()
+    .into_iter()
+    .map(|(base, flatpak)| (base.join("plugins"), flatpak))
+    .collect()
+}
+
+pub fn profile_grants_path(profile: &str) -> PathBuf {
+    let profile = if profile.trim().is_empty() {
+        "default"
+    } else {
+        profile.trim()
+    };
+    cordial_data_dirs()
+    .into_iter()
+    .next()
+    .map(|(base, _)| base.join("profiles").join(profile).join("plugin-grants.json"))
+    .unwrap_or_else(|| model::home().join(".local/share/cordial/profiles/default/plugin-grants.json"))
+}
+
+pub fn load_grants(profile: &str) -> BTreeMap<String, Vec<String>> {
+    let path = profile_grants_path(profile);
+    let Ok(text) = fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_grants(profile: &str, grants: &BTreeMap<String, Vec<String>>) -> Result<(), String> {
+    let path = profile_grants_path(profile);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(grants).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())
 }
 
 pub fn load_plugins() -> Vec<Plugin> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(model::plugins_dir()) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(dir.join("plugin.json")) else {
+    let mut seen_ids = std::collections::BTreeSet::new();
+
+    for (dir_root, from_flatpak) in plugins_dirs() {
+        let Ok(entries) = fs::read_dir(&dir_root) else {
             continue;
         };
-        let Ok(manifest) = serde_json::from_str::<Manifest>(&text) else {
-            continue;
-        };
-        let dir_name = entry.file_name().to_string_lossy().to_string();
-        let exec = Path::new(&manifest.exec);
-        let escapes = exec.is_absolute()
-            || exec
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir));
-        if !valid_id(&manifest.id) || manifest.id != dir_name || escapes {
-            continue;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(dir.join("plugin.json")) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_str::<Manifest>(&text) else {
+                continue;
+            };
+            if !valid_id(&manifest.id) || manifest.id != name {
+                continue;
+            }
+            if let Some(entry_rel) = &manifest.entry {
+                let p = Path::new(entry_rel);
+                if p.is_absolute()
+                    || p.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        continue;
+                    }
+            }
+            if seen_ids.insert(manifest.id.clone()) {
+                out.push(Plugin {
+                    manifest,
+                    dir,
+                    from_flatpak,
+                });
+            }
         }
-        out.push(Plugin { manifest, dir });
     }
+
     out.sort_by(|a, b| {
         a.manifest
-            .name
-            .to_lowercase()
-            .cmp(&b.manifest.name.to_lowercase())
+        .name
+        .to_lowercase()
+        .cmp(&b.manifest.name.to_lowercase())
     });
     out
 }
 
-pub fn create_example_plugin() -> Result<(), String> {
-    let dir = model::plugins_dir().join("example-log");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let manifest = r#"{
-  "id": "example-log",
-  "name": "Example: session log",
-  "description": "Appends a timestamped line to its own private data folder.",
-  "exec": "run.sh",
-  "hooks": ["pre_launch", "post_exit"],
-  "permissions": []
-}
-"#;
-    let script = r#"#!/bin/sh
-# Runs inside the sandbox. MOCKTAIL_LAUNCHER_HOOK is "pre_launch" or "post_exit".
-# /data is this plugin's private writable folder (also $HOME).
-echo "$(date '+%F %T') $MOCKTAIL_LAUNCHER_HOOK" >> /data/example.log
-"#;
-    fs::write(dir.join("plugin.json"), manifest).map_err(|e| e.to_string())?;
-    let script_path = dir.join("run.sh");
-    fs::write(&script_path, script).map_err(|e| e.to_string())?;
-    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
-        .map_err(|e| e.to_string())
+pub fn deno_path() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        if let Some(found) = std::env::split_paths(&path_var)
+            .map(|d| d.join("deno"))
+            .find(|p| p.is_file())
+            {
+                return Some(found);
+            }
+    }
+    for (base, _) in cordial_data_dirs() {
+        let candidate = base.join("deno/deno");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
-// ---------------------------------------------------------------- permissions
-
-/// Permissions that are both requested by the plugin and granted by the user.
-pub fn effective_perms(cfg: &LauncherCfg, p: &Plugin) -> Vec<String> {
-    let granted = cfg.grants.get(&p.manifest.id);
+pub fn effective_grants(cfg: &LauncherCfg, p: &Plugin) -> Vec<String> {
+    let profile_grants = load_grants("default");
+    let from_file = profile_grants.get(&p.manifest.id);
+    let from_cfg = cfg.grants.get(&p.manifest.id);
     p.manifest
-        .permissions
-        .iter()
-        .filter(|perm| KNOWN_PERMS.iter().any(|(id, _, _)| id == perm))
-        .filter(|perm| granted.map_or(false, |g| g.contains(perm)))
-        .cloned()
-        .collect()
+    .capabilities
+    .iter()
+    .filter(|cap| {
+        from_file.map_or(false, |g| g.contains(cap))
+        || from_cfg.map_or(false, |g| g.contains(cap))
+    })
+    .cloned()
+    .collect()
 }
 
-// ---------------------------------------------------------------- sandbox
-
-pub fn bwrap_path() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join("bwrap"))
-        .find(|p| p.is_file())
-}
-
-pub fn sandbox_command(p: &Plugin, hook: &str, perms: &[String]) -> Result<Command, String> {
-    let bwrap = bwrap_path().ok_or_else(|| {
-        "bubblewrap (bwrap) is not installed, so plugins are disabled. \
-         Arch: sudo pacman -S bubblewrap"
-            .to_string()
+pub fn run_plugin(p: &Plugin, hook: &str, grants: &[String]) -> Result<(), String> {
+    let Some(entry_rel) = &p.manifest.entry else {
+        return Ok(());
+    };
+    let deno = deno_path().ok_or_else(|| {
+        "deno not found on PATH or in Cordial's data directory (Arch: sudo pacman -S deno)".to_string()
     })?;
-    let data = model::plugin_data_dir(&p.manifest.id);
-    fs::create_dir_all(&data).map_err(|e| format!("cannot create data folder: {e}"))?;
-
-    let has = |name: &str| perms.iter().any(|x| x == name);
-    let mut c = Command::new(bwrap);
-    c.args([
-        "--unshare-all",
-        "--die-with-parent",
-        "--new-session",
-        "--clearenv",
-        "--cap-drop",
-        "ALL",
-    ]);
-    if has("network") {
-        c.arg("--share-net");
+    let entry_path = p.dir.join(entry_rel);
+    if !entry_path.is_file() {
+        return Err(format!("missing entry module {}", entry_path.display()));
     }
 
-    // Read-only system. /bin, /lib etc. are symlinks on most distros; mirror them.
-    c.args(["--ro-bind", "/usr", "/usr"]);
-    for top in ["/bin", "/sbin", "/lib", "/lib64"] {
-        let path = Path::new(top);
-        match fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_symlink() => {
-                if let Ok(target) = fs::read_link(path) {
-                    c.arg("--symlink").arg(target).arg(top);
-                }
+    let mut cmd = Command::new(deno);
+    cmd.args(["run", "--no-prompt"])
+    .current_dir(&p.dir)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit());
+
+    let mut child = cmd.spawn().map_err(|e| format!("failed to start deno: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let hello = serde_json::json!({
+            "protocol": "cordial.runtime/1",
+            "event": hook,
+            "plugin": p.manifest.id,
+            "grants": grants,
+        });
+        let _ = writeln!(stdin, "{hello}");
+    }
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            Ok(m) if m.is_dir() => {
-                c.args(["--ro-bind", top, top]);
-            }
-            _ => {}
-        }
-    }
-    c.args(["--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache"]);
-    if has("network") {
-        for f in [
-            "/etc/resolv.conf",
-            "/etc/hosts",
-            "/etc/nsswitch.conf",
-            "/etc/ssl",
-            "/etc/ca-certificates",
-            "/etc/pki",
-        ] {
-            c.args(["--ro-bind-try", f, f]);
-        }
-    }
-    c.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
-
-    // The plugin itself (read-only) and its private data folder.
-    c.arg("--ro-bind").arg(&p.dir).arg("/plugin");
-    c.arg("--bind").arg(&data).arg("/data");
-
-    // Mocktail's config, only if granted.
-    let cfg_dir = model::mocktail_config_dir();
-    if has("config_write") {
-        c.arg("--bind-try").arg(&cfg_dir).arg("/mocktail-config");
-        c.args(["--setenv", "MOCKTAIL_CONFIG_DIR", "/mocktail-config"]);
-    } else if has("config_read") {
-        c.arg("--ro-bind-try").arg(&cfg_dir).arg("/mocktail-config");
-        c.args(["--setenv", "MOCKTAIL_CONFIG_DIR", "/mocktail-config"]);
-    }
-
-    c.args(["--setenv", "PATH", "/usr/bin:/bin"]);
-    c.args(["--setenv", "HOME", "/data"]);
-    c.args(["--setenv", "MOCKTAIL_LAUNCHER_HOOK", hook]);
-    c.args(["--chdir", "/plugin"]);
-    c.arg("--");
-    c.arg(Path::new("/plugin").join(&p.manifest.exec));
-    Ok(c)
-}
-
-/// Runs one hook inside the sandbox. Output goes to
-/// ~/.local/state/mocktail-launcher/plugin-logs/<id>.log.
-pub fn run_plugin(p: &Plugin, hook: &str, perms: &[String]) -> Result<(), String> {
-    let mut cmd = sandbox_command(p, hook, perms)?;
-
-    let log_dir = model::state_dir().join("plugin-logs");
-    fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_dir.join(format!("{}.log", p.manifest.id)))
-        .map_err(|e| e.to_string())?;
-    let log_err = log.try_clone().map_err(|e| e.to_string())?;
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err));
-
-    let mut child = cmd.spawn().map_err(|e| format!("could not start: {e}"))?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("exited with {status} (see its log)")),
-            Err(e) => return Err(e.to_string()),
-            Ok(None) if start.elapsed() > HOOK_TIMEOUT => {
+            if serde_json::from_str::<serde_json::Value>(trimmed).is_err() {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("timed out and was stopped".into());
+                return Err(format!("plugin {} emitted non-JSON stdout: {trimmed}", p.manifest.id));
             }
-            Ok(None) => thread::sleep(Duration::from_millis(100)),
         }
+    }
+
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("deno exited with {status}"))
     }
 }
 
 pub fn run_hooks(hook: &str, cfg: &LauncherCfg, plugins: &[Plugin], say: &dyn Fn(String)) {
-    for p in plugins.iter().filter(|p| {
-        cfg.enabled_plugins.contains(&p.manifest.id) && p.manifest.hooks.iter().any(|h| h == hook)
-    }) {
-        say(format!("Plugin “{}” ({hook})…", p.manifest.name));
-        let perms = effective_perms(cfg, p);
-        if let Err(e) = run_plugin(p, hook, &perms) {
-            say(format!("Plugin “{}” was skipped or failed: {e}", p.manifest.name));
+    for p in plugins.iter().filter(|p| cfg.enabled_plugins.contains(&p.manifest.id)) {
+        say(format!("Cordial plugin “{}” ({hook})…", p.manifest.name));
+        let grants = effective_grants(cfg, p);
+        if let Err(e) = run_plugin(p, hook, &grants) {
+            say(format!("Plugin “{}” failed: {e}", p.manifest.name));
         }
     }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if from.is_file() {
+            fs::copy(&from, &to).map_err(|e| format!("failed to copy {}: {e}", from.display()))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn import_plugin_dir(src_dir: &Path) -> Result<Manifest, String> {
+    let manifest_path = src_dir.join("plugin.json");
+    let text = fs::read_to_string(&manifest_path)
+    .map_err(|_| "selected folder does not contain plugin.json".to_string())?;
+    let manifest: Manifest = serde_json::from_str(&text)
+    .map_err(|e| format!("invalid plugin.json: {e}"))?;
+
+    if !valid_id(&manifest.id) {
+        return Err(format!(
+            "invalid plugin id “{}” (use lowercase letters, digits, '-' or '_')",
+                           manifest.id
+        ));
+    }
+    if let Some(entry_rel) = &manifest.entry {
+        let p = Path::new(entry_rel);
+        if p.is_absolute()
+            || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err("plugin entry path must stay inside the plugin folder".to_string());
+            }
+    }
+
+    let plugins_root = cordial_data_dirs()
+    .into_iter()
+    .next()
+    .map(|(base, _)| base.join("plugins"))
+    .unwrap_or_else(|| model::home().join(".local/share/cordial/plugins"));
+    let dest = plugins_root.join(&manifest.id);
+
+    if src_dir.canonicalize().ok() == dest.canonicalize().ok() {
+        return Ok(manifest);
+    }
+
+    if dest.exists() {
+        fs::remove_dir_all(&dest).map_err(|e| format!("could not replace existing plugin: {e}"))?;
+    }
+    copy_dir_recursive(src_dir, &dest)?;
+    Ok(manifest)
 }

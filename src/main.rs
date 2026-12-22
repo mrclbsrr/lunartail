@@ -1,9 +1,10 @@
-//! Mocktail Launcher: a small GTK4/libadwaita front end for Mocktail.
+//! Lunartail: a small GTK4/libadwaita front end for Mocktail.
 //!
 //! Pages: Play, Plugins, Settings, Advanced.
 //! - Settings is generated from the keys that already exist in YOUR config.yaml
 //!   (switches, dropdowns, number fields, text fields) and never adds new keys.
-//! - Plugins run inside a bubblewrap sandbox with permissions you grant one by one.
+//! - Plugins discover Cordial-compatible plugins, manage profile capability
+//!   grants, and run entry modules under Deno.
 //! - Advanced has the FFlag list editor and raw editors for both files.
 
 mod model;
@@ -23,7 +24,7 @@ use serde_yaml::Value as Yaml;
 use model::*;
 use plugins::*;
 
-const APP_ID: &str = "io.github.mrcl.MocktailLauncher";
+const APP_ID: &str = "io.github.mrcl.Lunartail";
 
 // ---------------------------------------------------------------- launching
 
@@ -85,23 +86,23 @@ fn toast_short(overlay: &adw::ToastOverlay, msg: &str) {
 
 fn buffer_text(buffer: &gtk::TextBuffer) -> String {
     buffer
-        .text(&buffer.start_iter(), &buffer.end_iter(), false)
-        .to_string()
+    .text(&buffer.start_iter(), &buffer.end_iter(), false)
+    .to_string()
 }
 
 fn text_card(buffer: &gtk::TextBuffer, height: i32) -> gtk::ScrolledWindow {
     let view = gtk::TextView::builder()
-        .buffer(buffer)
-        .monospace(true)
-        .left_margin(10)
-        .right_margin(10)
-        .top_margin(8)
-        .bottom_margin(8)
-        .build();
+    .buffer(buffer)
+    .monospace(true)
+    .left_margin(10)
+    .right_margin(10)
+    .top_margin(8)
+    .bottom_margin(8)
+    .build();
     let scroll = gtk::ScrolledWindow::builder()
-        .min_content_height(height)
-        .child(&view)
-        .build();
+    .min_content_height(height)
+    .child(&view)
+    .build();
     scroll.add_css_class("card");
     scroll
 }
@@ -122,14 +123,14 @@ fn esc(s: &str) -> String {
 
 fn scrolled_clamped(content: &impl IsA<gtk::Widget>) -> gtk::Widget {
     let clamp = adw::Clamp::builder()
-        .maximum_size(680)
-        .child(content)
-        .build();
+    .maximum_size(680)
+    .child(content)
+    .build();
     gtk::ScrolledWindow::builder()
-        .child(&clamp)
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .build()
-        .upcast()
+    .child(&clamp)
+    .hscrollbar_policy(gtk::PolicyType::Never)
+    .build()
+    .upcast()
 }
 
 fn padded_box() -> gtk::Box {
@@ -150,11 +151,11 @@ fn play_page(cfg: Rc<RefCell<LauncherCfg>>) -> gtk::Widget {
     play.set_halign(gtk::Align::Center);
 
     let page = adw::StatusPage::builder()
-        .icon_name("media-playback-start-symbolic")
-        .title("Mocktail")
-        .description("Ready.")
-        .child(&play)
-        .build();
+    .icon_name("media-playback-start-symbolic")
+    .title("Lunartail")
+    .description("Ready.")
+    .child(&play)
+    .build();
 
     let (tx, rx) = async_channel::unbounded::<Msg>();
     {
@@ -163,10 +164,10 @@ fn play_page(cfg: Rc<RefCell<LauncherCfg>>) -> gtk::Widget {
             while let Ok(msg) = rx.recv().await {
                 match msg {
                     Msg::Status(s) => page.set_description(Some(&s)),
-                    Msg::Done => {
-                        play.set_sensitive(true);
-                        page.set_description(Some("Ready."));
-                    }
+                                 Msg::Done => {
+                                     play.set_sensitive(true);
+                                     page.set_description(Some("Ready."));
+                                 }
                 }
             }
         });
@@ -185,10 +186,18 @@ fn play_page(cfg: Rc<RefCell<LauncherCfg>>) -> gtk::Widget {
 
 // ---------------------------------------------------------------- Plugins
 
+fn primary_plugins_dir() -> PathBuf {
+    plugins_dirs()
+    .into_iter()
+    .next()
+    .map(|(dir, _)| dir)
+    .unwrap_or_else(|| model::home().join(".local/share/cordial/plugins"))
+}
+
 fn plugins_page(cfg: Rc<RefCell<LauncherCfg>>, overlay: &adw::ToastOverlay) -> gtk::Widget {
     let banner = adw::Banner::new(
-        "bubblewrap (bwrap) is not installed, so plugins will not run. \
-         Arch: sudo pacman -S bubblewrap",
+        "deno was not found on PATH or in Cordial's data folder, so scripted plugins cannot run. \
+Arch: sudo pacman -S deno",
     );
 
     let list = gtk::ListBox::new();
@@ -196,42 +205,57 @@ fn plugins_page(cfg: Rc<RefCell<LauncherCfg>>, overlay: &adw::ToastOverlay) -> g
     list.set_selection_mode(gtk::SelectionMode::None);
 
     let rebuild: Rc<dyn Fn()> = Rc::new({
-        let (list, cfg, banner) = (list.clone(), cfg.clone(), banner.clone());
+        let (list, cfg, banner, overlay) =
+        (list.clone(), cfg.clone(), banner.clone(), overlay.clone());
         move || {
-            banner.set_revealed(bwrap_path().is_none());
+            let found = load_plugins();
+            let needs_deno = found.iter().any(|p| p.manifest.entry.is_some());
+            banner.set_revealed(needs_deno && deno_path().is_none());
+
             while let Some(child) = list.first_child() {
                 list.remove(&child);
             }
-            let found = load_plugins();
+
             if found.is_empty() {
+                let dirs_text = plugins_dirs()
+                .into_iter()
+                .map(|(d, is_fp)| {
+                    if is_fp {
+                        format!("{} (Flatpak)", d.display())
+                    } else {
+                        d.display().to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
                 let row = adw::ActionRow::builder()
-                    .title("No plugins installed")
-                    .subtitle(esc(&format!(
-                        "Put plugin folders in {}",
-                        plugins_dir().display()
-                    )))
-                    .build();
+                .title("No Cordial plugins found")
+                .subtitle(esc(&format!("Put plugin folders in {dirs_text}")))
+                .build();
                 list.append(&row);
                 return;
             }
+
+            let mut profile_grants = load_grants("default");
             for p in found {
-                let hooks = if p.manifest.hooks.is_empty() {
-                    "no hooks".to_string()
-                } else {
-                    p.manifest.hooks.join(", ")
+                let entry_desc = match (&p.manifest.entry, p.from_flatpak) {
+                    (Some(entry), true) => format!("entry: {entry} · Flatpak"),
+                                        (Some(entry), false) => format!("entry: {entry}"),
+                                        (None, true) => "data-only plugin · Flatpak".to_string(),
+                                        (None, false) => "data-only plugin".to_string(),
                 };
                 let subtitle = if p.manifest.description.is_empty() {
-                    hooks.clone()
+                    entry_desc
                 } else {
-                    format!("{}\nRuns on: {hooks}", p.manifest.description)
+                    format!("{}\n{entry_desc}", p.manifest.description)
                 };
                 let enabled = cfg.borrow().enabled_plugins.contains(&p.manifest.id);
                 let expander = adw::ExpanderRow::builder()
-                    .title(esc(&p.manifest.name))
-                    .subtitle(esc(&subtitle))
-                    .show_enable_switch(true)
-                    .enable_expansion(enabled)
-                    .build();
+                .title(esc(&p.manifest.name))
+                .subtitle(esc(&subtitle))
+                .show_enable_switch(true)
+                .enable_expansion(enabled)
+                .build();
 
                 {
                     let (cfg, id) = (cfg.clone(), p.manifest.id.clone());
@@ -247,54 +271,62 @@ fn plugins_page(cfg: Rc<RefCell<LauncherCfg>>, overlay: &adw::ToastOverlay) -> g
                     });
                 }
 
-                // One switch per permission the plugin asks for.
-                let mut asked = 0;
-                for perm in &p.manifest.permissions {
-                    let Some((pid, title, why)) =
-                        KNOWN_PERMS.iter().find(|(id, _, _)| id == perm)
-                    else {
-                        let row = adw::ActionRow::builder()
-                            .title(esc(&format!("Unknown permission “{perm}”")))
-                            .subtitle("Ignored. It will never be granted.")
-                            .build();
-                        expander.add_row(&row);
-                        continue;
-                    };
-                    asked += 1;
-                    let granted = cfg
+                if p.manifest.capabilities.is_empty() {
+                    let row = adw::ActionRow::builder()
+                    .title("Declares no capabilities")
+                    .subtitle("No profile capability grants required.")
+                    .build();
+                    expander.add_row(&row);
+                } else {
+                    for cap in &p.manifest.capabilities {
+                        let granted_file = profile_grants
+                        .get(&p.manifest.id)
+                        .map_or(false, |g| g.iter().any(|x| x == cap));
+                        let granted_cfg = cfg
                         .borrow()
                         .grants
                         .get(&p.manifest.id)
-                        .map_or(false, |g| g.iter().any(|x| x == pid));
-                    let row = adw::SwitchRow::builder()
-                        .title(*title)
-                        .subtitle(*why)
-                        .active(granted)
+                        .map_or(false, |g| g.iter().any(|x| x == cap));
+                        let row = adw::SwitchRow::builder()
+                        .title(esc(cap))
+                        .subtitle("Granted in Cordial profile “default”")
+                        .active(granted_file || granted_cfg)
                         .build();
-                    let (cfg, id, pid) = (cfg.clone(), p.manifest.id.clone(), pid.to_string());
-                    row.connect_active_notify(move |r| {
-                        {
-                            let mut c = cfg.borrow_mut();
-                            let entry = c.grants.entry(id.clone()).or_default();
-                            entry.retain(|x| x != &pid);
-                            if r.is_active() {
-                                entry.push(pid.clone());
+
+                        let (cfg, overlay, id, cap_name) = (
+                            cfg.clone(),
+                                                            overlay.clone(),
+                                                            p.manifest.id.clone(),
+                                                            cap.clone(),
+                        );
+                        row.connect_active_notify(move |r| {
+                            let active = r.is_active();
+                            {
+                                let mut c = cfg.borrow_mut();
+                                let entry = c.grants.entry(id.clone()).or_default();
+                                entry.retain(|x| x != &cap_name);
+                                if active {
+                                    entry.push(cap_name.clone());
+                                }
                             }
-                        }
-                        let _ = cfg.borrow().save();
-                    });
-                    expander.add_row(&row);
+                            let _ = cfg.borrow().save();
+
+                            let mut grants = load_grants("default");
+                            let entry = grants.entry(id.clone()).or_default();
+                            entry.retain(|x| x != &cap_name);
+                            if active {
+                                entry.push(cap_name.clone());
+                            }
+                            if let Err(e) = save_grants("default", &grants) {
+                                toast(&overlay, &format!("Could not save Cordial grant: {e}"));
+                            }
+                        });
+                        expander.add_row(&row);
+                    }
                 }
-                if asked == 0 && p.manifest.permissions.is_empty() {
-                    let row = adw::ActionRow::builder()
-                        .title("Asks for no permissions")
-                        .subtitle(
-                            "Runs with no network and no access to your files, \
-                             only its own private data folder.",
-                        )
-                        .build();
-                    expander.add_row(&row);
-                }
+
+                // Keep local map in sync if a plugin had no capabilities.
+                let _ = &mut profile_grants;
                 list.append(&expander);
             }
         }
@@ -302,8 +334,7 @@ fn plugins_page(cfg: Rc<RefCell<LauncherCfg>>, overlay: &adw::ToastOverlay) -> g
     rebuild();
 
     let refresh = gtk::Button::with_label("Refresh");
-    let open = gtk::Button::with_label("Open folder");
-    let example = gtk::Button::with_label("Add example plugin");
+    let open = gtk::Button::with_label("Open Cordial folder");
 
     {
         let rebuild = rebuild.clone();
@@ -312,31 +343,21 @@ fn plugins_page(cfg: Rc<RefCell<LauncherCfg>>, overlay: &adw::ToastOverlay) -> g
     {
         let overlay = overlay.clone();
         open.connect_clicked(move |_| {
-            let dir = plugins_dir();
+            let dir = primary_plugins_dir();
             let _ = fs::create_dir_all(&dir);
             let uri = format!("file://{}", dir.display());
             if let Err(e) =
                 gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
-            {
-                toast(&overlay, &format!("Could not open folder: {e}"));
-            }
-        });
-    }
-    {
-        let (overlay, rebuild) = (overlay.clone(), rebuild.clone());
-        example.connect_clicked(move |_| {
-            match create_example_plugin() {
-                Ok(()) => toast(&overlay, "Example added. Switch it on to use it."),
-                Err(e) => toast(&overlay, &format!("Could not add example: {e}")),
-            }
-            rebuild();
+                {
+                    toast(&overlay, &format!("Could not open folder: {e}"));
+                }
         });
     }
 
     let note = gtk::Label::new(Some(
-        "Plugins run in a sandbox: no network, no access to your files and no display, \
-         unless you grant it below. Each gets a private data folder. \
-         Output is logged to ~/.local/state/mocktail-launcher/plugin-logs/.",
+        "Discovers Cordial plugins from ~/.local/share/cordial/plugins/ \
+(and Flatpak if present), saves grants to profiles/default/plugin-grants.json, \
+and runs entry modules with Deno.",
     ));
     note.set_wrap(true);
     note.set_xalign(0.0);
@@ -346,7 +367,7 @@ fn plugins_page(cfg: Rc<RefCell<LauncherCfg>>, overlay: &adw::ToastOverlay) -> g
     content.append(&banner);
     content.append(&note);
     content.append(&list);
-    content.append(&button_row(&[&refresh, &open, &example]));
+    content.append(&button_row(&[&refresh, &open]));
     scrolled_clamped(&content)
 }
 
@@ -373,8 +394,8 @@ fn commit(state: &YamlState, keys: &[String], new: Yaml, overlay: &adw::ToastOve
         return;
     }
     let saved = serde_yaml::to_string(&*v)
-        .map_err(|e| e.to_string())
-        .and_then(|text| write_with_backup(&config_path(), &text));
+    .map_err(|e| e.to_string())
+    .and_then(|text| write_with_backup(&config_path(), &text));
     match saved {
         Ok(()) => toast_short(overlay, "Saved"),
         Err(e) => {
@@ -390,7 +411,11 @@ fn make_row(leaf: &Leaf, state: &YamlState, overlay: &adw::ToastOverlay) -> (gtk
     let title = if leaf.path.len() <= 2 {
         pretty(leaf.path.last().map(String::as_str).unwrap_or(&key))
     } else {
-        leaf.path[1..].iter().map(|s| pretty(s)).collect::<Vec<_>>().join(" › ")
+        leaf.path[1..]
+        .iter()
+        .map(|s| pretty(s))
+        .collect::<Vec<_>>()
+        .join(" › ")
     };
     let desc = meta.map(|m| m.desc).unwrap_or("");
     let subtitle = if desc.is_empty() {
@@ -407,40 +432,69 @@ fn make_row(leaf: &Leaf, state: &YamlState, overlay: &adw::ToastOverlay) -> (gtk
             let shown = match &leaf.value {
                 Yaml::String(s) => s.clone(),
                 Yaml::Number(n) => n.to_string(),
-                other => serde_yaml::to_string(other).unwrap_or_default().trim().to_string(),
+                other => serde_yaml::to_string(other)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             };
             text_row(&title, &subtitle, &shown, true, keys, state, overlay)
         }
-        (Yaml::Bool(b), _) => {
-            let row = adw::SwitchRow::builder()
-                .title(esc(&title))
-                .subtitle(&subtitle)
-                .active(*b)
-                .build();
-            let (state, overlay) = (state.clone(), overlay.clone());
-            row.connect_active_notify(move |r| {
-                commit(&state, &keys, Yaml::Bool(r.is_active()), &overlay);
-            });
-            row.upcast()
-        }
-        (Yaml::String(s), Some(Hint::Choice(options))) => {
-            let mut choices: Vec<String> = options.iter().map(|s| s.to_string()).collect();
-            // Never lose a value the file already has.
-            if !choices.contains(s) {
-                choices.push(s.clone());
-            }
-            let refs: Vec<&str> = choices.iter().map(String::as_str).collect();
+        (current, Some(Hint::Choice(options))) => {
+            let current_label = match current {
+                Yaml::Bool(true) => "on".to_string(),
+                Yaml::Bool(false) => "off".to_string(),
+                Yaml::String(s) => s.clone(),
+                other => serde_yaml::to_string(other)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            };
+            let preserve_bool = matches!(current, Yaml::Bool(_));
+            let mut choices: Vec<String> = options.iter().map(|s| (*s).to_string()).collect();
+            if !current_label.is_empty()
+                && !choices
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&current_label))
+                {
+                    choices.push(current_label.clone());
+                }
+                let refs: Vec<&str> = choices.iter().map(String::as_str).collect();
             let row = adw::ComboRow::builder()
-                .title(esc(&title))
-                .subtitle(&subtitle)
-                .model(&gtk::StringList::new(&refs))
-                .build();
-            row.set_selected(choices.iter().position(|c| c == s).unwrap_or(0) as u32);
+            .title(esc(&title))
+            .subtitle(&subtitle)
+            .model(&gtk::StringList::new(&refs))
+            .build();
+            let selected = choices
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(&current_label))
+            .unwrap_or(0) as u32;
+            row.set_selected(selected);
             let (state, overlay) = (state.clone(), overlay.clone());
             row.connect_selected_notify(move |r| {
                 if let Some(choice) = choices.get(r.selected() as usize) {
-                    commit(&state, &keys, Yaml::String(choice.clone()), &overlay);
+                    let new_val = if preserve_bool {
+                        match choice.to_lowercase().as_str() {
+                            "on" | "true" | "1" => Yaml::Bool(true),
+                                        "off" | "false" | "0" => Yaml::Bool(false),
+                                        _ => Yaml::String(choice.clone()),
+                        }
+                    } else {
+                        Yaml::String(choice.clone())
+                    };
+                    commit(&state, &keys, new_val, &overlay);
                 }
+            });
+            row.upcast()
+        }
+        (Yaml::Bool(b), _) => {
+            let row = adw::SwitchRow::builder()
+            .title(esc(&title))
+            .subtitle(&subtitle)
+            .active(*b)
+            .build();
+            let (state, overlay) = (state.clone(), overlay.clone());
+            row.connect_active_notify(move |r| {
+                commit(&state, &keys, Yaml::Bool(r.is_active()), &overlay);
             });
             row.upcast()
         }
@@ -472,17 +526,17 @@ fn make_row(leaf: &Leaf, state: &YamlState, overlay: &adw::ToastOverlay) -> (gtk
         (Yaml::Null, _) => text_row(&title, &subtitle, "", false, keys, state, overlay),
         (other, _) => {
             let shown = serde_yaml::to_string(other)
-                .unwrap_or_default()
-                .trim()
-                .replace('\n', ", ");
+            .unwrap_or_default()
+            .trim()
+            .replace('\n', ", ");
             let row = adw::ActionRow::builder()
-                .title(esc(&title))
-                .subtitle(format!(
-                    "{}\nList value, edit it under Advanced → config.yaml.\n<tt>{}</tt>",
-                    esc(&shown),
-                    esc(&key)
-                ))
-                .build();
+            .title(esc(&title))
+            .subtitle(format!(
+                "{}\nList value, edit it under Advanced → config.yaml.\n<tt>{}</tt>",
+                esc(&shown),
+                              esc(&key)
+            ))
+            .build();
             row.upcast()
         }
     };
@@ -498,7 +552,6 @@ fn text_row(
     state: &YamlState,
     overlay: &adw::ToastOverlay,
 ) -> gtk::Widget {
-    // EntryRow has no subtitle, so the description sits in a tooltip-like label row.
     let row = adw::EntryRow::builder().title(esc(title)).build();
     row.set_text(shown);
     row.set_show_apply_button(true);
@@ -511,7 +564,7 @@ fn text_row(
         } else if number_ok {
             match text.trim().parse::<i64>() {
                 Ok(n) => Yaml::Number(serde_yaml::Number::from(n)),
-                Err(_) => Yaml::String(text),
+                      Err(_) => Yaml::String(text),
             }
         } else {
             Yaml::String(text)
@@ -537,14 +590,14 @@ fn settings_page(
 
     // --- launcher options (static)
     let launch_group = adw::PreferencesGroup::builder()
-        .title("Launcher")
-        .description("How the Play button starts Mocktail.")
-        .build();
+    .title("Launcher")
+    .description("How the Play button starts Mocktail.")
+    .build();
     let command = adw::EntryRow::builder().title("Command").build();
     command.set_text(&cfg.borrow().command);
     let wrapper = adw::EntryRow::builder()
-        .title("Wrapper (optional, e.g. gamemoderun)")
-        .build();
+    .title("Wrapper (optional, e.g. gamemoderun)")
+    .build();
     wrapper.set_text(&cfg.borrow().wrapper);
     launch_group.add(&command);
     launch_group.add(&wrapper);
@@ -564,10 +617,10 @@ fn settings_page(
     {
         let (command, wrapper, env_buffer, overlay, cfg) = (
             command.clone(),
-            wrapper.clone(),
-            env_buffer.clone(),
-            overlay.clone(),
-            cfg.clone(),
+                                                            wrapper.clone(),
+                                                            env_buffer.clone(),
+                                                            overlay.clone(),
+                                                            cfg.clone(),
         );
         save_launch.connect_clicked(move |_| {
             {
@@ -578,7 +631,7 @@ fn settings_page(
             }
             match cfg.borrow().save() {
                 Ok(()) => toast(&overlay, "Launcher options saved"),
-                Err(e) => toast(&overlay, &format!("Not saved: {e}")),
+                                    Err(e) => toast(&overlay, &format!("Not saved: {e}")),
             }
         });
     }
@@ -617,11 +670,11 @@ fn settings_page(
     let reload: Rc<dyn Fn()> = Rc::new({
         let (page, state, groups, items, overlay, apply_filter) = (
             page.clone(),
-            state.clone(),
-            groups.clone(),
-            items.clone(),
-            overlay.clone(),
-            apply_filter.clone(),
+                                                                   state.clone(),
+                                                                   groups.clone(),
+                                                                   items.clone(),
+                                                                   overlay.clone(),
+                                                                   apply_filter.clone(),
         );
         move || {
             for g in groups.borrow_mut().drain(..) {
@@ -639,29 +692,27 @@ fn settings_page(
 
             let text = match fs::read_to_string(config_path()) {
                 Ok(t) => t,
-                Err(_) => {
-                    notice("No config.yaml yet. Start Mocktail once so it creates one.");
-                    return;
-                }
+                                       Err(_) => {
+                                           notice("No config.yaml yet. Start Mocktail once so it creates one.");
+                                           return;
+                                       }
             };
             let parsed: Yaml = match serde_yaml::from_str(&text) {
                 Ok(v) => v,
-                Err(e) => {
-                    notice(&format!(
-                        "config.yaml has a syntax error: {e}. Fix it under Advanced."
-                    ));
-                    return;
-                }
+                                       Err(e) => {
+                                           notice(&format!(
+                                               "config.yaml has a syntax error: {e}. Fix it under Advanced."
+                                           ));
+                                           return;
+                                       }
             };
             *state.borrow_mut() = parsed.clone();
 
             let mut leaves = Vec::new();
             collect_leaves(&mut Vec::new(), &parsed, &mut leaves);
 
-            // Group by top-level key, in file order.
             let mut order: Vec<String> = Vec::new();
             for leaf in &leaves {
-                // Skip bookkeeping keys such as `version`.
                 if leaf.path.len() == 1 && leaf.path[0].contains("version") {
                     continue;
                 }
@@ -672,13 +723,13 @@ fn settings_page(
                 };
                 let gi = match order.iter().position(|x| x == &g) {
                     Some(i) => i,
-                    None => {
-                        order.push(g.clone());
-                        let group = adw::PreferencesGroup::builder().title(pretty(&g)).build();
-                        page.add(&group);
-                        groups.borrow_mut().push(group);
-                        order.len() - 1
-                    }
+                                       None => {
+                                           order.push(g.clone());
+                                           let group = adw::PreferencesGroup::builder().title(pretty(&g)).build();
+                                           page.add(&group);
+                                           groups.borrow_mut().push(group);
+                                           order.len() - 1
+                                       }
                 };
                 let (widget, haystack) = make_row(leaf, &state, &overlay);
                 let group = groups.borrow()[gi].clone();
@@ -705,7 +756,6 @@ fn settings_page(
 
 // ---------------------------------------------------------------- Advanced
 
-/// Raw text editor for one of Mocktail's files. Returns the group and a reload fn.
 fn file_editor_group(
     title: &str,
     description: &str,
@@ -714,9 +764,9 @@ fn file_editor_group(
     overlay: &adw::ToastOverlay,
 ) -> (adw::PreferencesGroup, Rc<dyn Fn()>) {
     let group = adw::PreferencesGroup::builder()
-        .title(title)
-        .description(description)
-        .build();
+    .title(title)
+    .description(description)
+    .build();
 
     let buffer = gtk::TextBuffer::new(None);
     group.add(&text_card(&buffer, 200));
@@ -744,7 +794,7 @@ fn file_editor_group(
             let text = buffer_text(&buffer);
             match validate(kind, &text).and_then(|_| write_with_backup(&path, &text)) {
                 Ok(()) => toast(&overlay, "Saved (previous version kept as .bak)"),
-                Err(e) => toast(&overlay, &format!("Not saved: {e}")),
+                             Err(e) => toast(&overlay, &format!("Not saved: {e}")),
             }
         });
     }
@@ -778,15 +828,14 @@ fn save_flags(flags: &FlagMap, overlay: &adw::ToastOverlay) -> bool {
     }
 }
 
-/// Typed FFlag list: one row per flag, with apply and delete, plus an add form.
 fn fflags_group(overlay: &adw::ToastOverlay) -> (adw::PreferencesGroup, Rc<dyn Fn()>) {
     let group = adw::PreferencesGroup::builder()
-        .title("FFlag overrides")
-        .description(
-            "Roblox fast flags from fflags.json, applied on the next launch. \
-             Press Enter or the check mark to save a value.",
-        )
-        .build();
+    .title("FFlag overrides")
+    .description(
+        "Roblox fast flags from fflags.json, applied on the next launch. \
+Press Enter or the check mark to save a value.",
+    )
+    .build();
     let filter = gtk::SearchEntry::new();
     filter.set_placeholder_text(Some("Filter flags"));
     filter.set_margin_bottom(6);
@@ -795,7 +844,6 @@ fn fflags_group(overlay: &adw::ToastOverlay) -> (adw::PreferencesGroup, Rc<dyn F
     let flags: FlagMap = Rc::new(RefCell::new(serde_json::Map::new()));
     let rows: Rc<RefCell<Vec<(adw::EntryRow, String)>>> = Rc::new(RefCell::new(Vec::new()));
 
-    // Add form.
     let new_name = adw::EntryRow::builder().title("New flag name").build();
     let new_value = adw::EntryRow::builder().title("Value").build();
     let add_btn = gtk::Button::with_label("Add flag");
@@ -805,25 +853,25 @@ fn fflags_group(overlay: &adw::ToastOverlay) -> (adw::PreferencesGroup, Rc<dyn F
     let reload: Rc<dyn Fn()> = Rc::new({
         let (group, flags, rows, overlay, filter, rebuild) = (
             group.clone(),
-            flags.clone(),
-            rows.clone(),
-            overlay.clone(),
-            filter.clone(),
-            rebuild.clone(),
+                                                              flags.clone(),
+                                                              rows.clone(),
+                                                              overlay.clone(),
+                                                              filter.clone(),
+                                                              rebuild.clone(),
         );
         move || {
             for (row, _) in rows.borrow_mut().drain(..) {
                 group.remove(&row);
             }
             let parsed: serde_json::Map<String, serde_json::Value> =
-                fs::read_to_string(fflags_path())
-                    .ok()
-                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                    .and_then(|v| match v {
-                        serde_json::Value::Object(m) => Some(m),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+            fs::read_to_string(fflags_path())
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| match v {
+                serde_json::Value::Object(m) => Some(m),
+                      _ => None,
+            })
+            .unwrap_or_default();
             *flags.borrow_mut() = parsed;
 
             let names: Vec<String> = flags.borrow().keys().cloned().collect();
@@ -848,7 +896,7 @@ fn fflags_group(overlay: &adw::ToastOverlay) -> (adw::PreferencesGroup, Rc<dyn F
                 del.set_tooltip_text(Some("Remove this flag"));
                 {
                     let (flags, overlay, name, rebuild) =
-                        (flags.clone(), overlay.clone(), name.clone(), rebuild.clone());
+                    (flags.clone(), overlay.clone(), name.clone(), rebuild.clone());
                     del.connect_clicked(move |_| {
                         flags.borrow_mut().remove(&name);
                         if save_flags(&flags, &overlay) {
@@ -862,7 +910,6 @@ fn fflags_group(overlay: &adw::ToastOverlay) -> (adw::PreferencesGroup, Rc<dyn F
                 group.add(&row);
                 rows.borrow_mut().push((row, name.to_lowercase()));
             }
-            // Re-apply the filter text.
             let q = filter.text().to_lowercase();
             for (row, name) in rows.borrow().iter() {
                 row.set_visible(q.is_empty() || name.contains(q.trim()));
@@ -887,10 +934,10 @@ fn fflags_group(overlay: &adw::ToastOverlay) -> (adw::PreferencesGroup, Rc<dyn F
     {
         let (flags, overlay, reload, new_name, new_value) = (
             flags.clone(),
-            overlay.clone(),
-            reload.clone(),
-            new_name.clone(),
-            new_value.clone(),
+                                                             overlay.clone(),
+                                                             reload.clone(),
+                                                             new_name.clone(),
+                                                             new_value.clone(),
         );
         add_btn.connect_clicked(move |_| {
             let name = new_name.text().trim().to_string();
@@ -898,10 +945,9 @@ fn fflags_group(overlay: &adw::ToastOverlay) -> (adw::PreferencesGroup, Rc<dyn F
                 toast(&overlay, "Type a flag name first");
                 return;
             }
-            // Roblox flags are stored as strings, as in Mocktail's own example.
             flags
-                .borrow_mut()
-                .insert(name, serde_json::Value::String(new_value.text().to_string()));
+            .borrow_mut()
+            .insert(name, serde_json::Value::String(new_value.text().to_string()));
             if save_flags(&flags, &overlay) {
                 new_name.set_text("");
                 new_value.set_text("");
@@ -922,20 +968,20 @@ fn advanced_page(overlay: &adw::ToastOverlay) -> (gtk::Widget, Rc<dyn Fn()>) {
 
     let (raw_cfg, reload_cfg) = file_editor_group(
         "config.yaml (raw)",
-        "The full file. Mocktail refuses to start on keys it doesn't know. \
-         Only syntax is checked here. Saving keeps a .bak copy.",
-        config_path(),
-        Kind::Yaml,
-        overlay,
+                                                  "The full file. Mocktail refuses to start on keys it doesn't know. \
+Only syntax is checked here. Saving keeps a .bak copy.",
+config_path(),
+                                                  Kind::Yaml,
+                                                  overlay,
     );
     page.add(&raw_cfg);
 
     let (raw_flags, reload_raw_flags) = file_editor_group(
         "fflags.json (raw)",
-        "A JSON object of flag names and values.",
-        fflags_path(),
-        Kind::JsonObject,
-        overlay,
+                                                          "A JSON object of flag names and values.",
+                                                          fflags_path(),
+                                                          Kind::JsonObject,
+                                                          overlay,
     );
     page.add(&raw_flags);
 
@@ -958,42 +1004,41 @@ fn build_ui(app: &adw::Application) {
 
     stack.add_titled_with_icon(
         &play_page(cfg.clone()),
-        Some("play"),
-        "Play",
-        "media-playback-start-symbolic",
+                               Some("play"),
+                               "Play",
+                               "media-playback-start-symbolic",
     );
     stack.add_titled_with_icon(
         &plugins_page(cfg.clone(), &overlay),
-        Some("plugins"),
-        "Plugins",
-        "application-x-addon-symbolic",
+                               Some("plugins"),
+                               "Plugins",
+                               "application-x-addon-symbolic",
     );
     let (settings, reload_settings) = settings_page(cfg.clone(), &overlay);
     stack.add_titled_with_icon(
         &settings,
         Some("settings"),
-        "Settings",
-        "emblem-system-symbolic",
+                               "Settings",
+                               "emblem-system-symbolic",
     );
     let (advanced, reload_advanced) = advanced_page(&overlay);
     stack.add_titled_with_icon(
         &advanced,
         Some("advanced"),
-        "Advanced",
-        "document-edit-symbolic",
+                               "Advanced",
+                               "document-edit-symbolic",
     );
 
-    // Re-read the files whenever you open those tabs, so edits made elsewhere show up.
     stack.connect_visible_child_name_notify(move |s| match s.visible_child_name().as_deref() {
         Some("settings") => reload_settings(),
-        Some("advanced") => reload_advanced(),
-        _ => {}
+                                            Some("advanced") => reload_advanced(),
+                                            _ => {}
     });
 
     let switcher = adw::ViewSwitcher::builder()
-        .stack(&stack)
-        .policy(adw::ViewSwitcherPolicy::Wide)
-        .build();
+    .stack(&stack)
+    .policy(adw::ViewSwitcherPolicy::Wide)
+    .build();
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&switcher));
 
@@ -1005,31 +1050,34 @@ fn build_ui(app: &adw::Application) {
     root.append(&overlay);
 
     let window = adw::ApplicationWindow::builder()
-        .application(app)
-        .title("Mocktail Launcher")
-        .default_width(760)
-        .default_height(720)
-        .content(&root)
-        .build();
+    .application(app)
+    .title("Lunartail")
+    .default_width(760)
+    .default_height(720)
+    .content(&root)
+    .build();
     window.present();
 }
 
-/// `mocktail-launcher --run-plugin <id> [hook]`: run one plugin hook in its
-/// sandbox from the terminal, using the permissions you granted. For testing.
+/// `lunartail --run-plugin <id> [hook]`: run one Cordial plugin hook from the
+/// terminal using the granted capabilities. For testing.
 fn cli_run_plugin(args: &[String]) -> glib::ExitCode {
     let Some(id) = args.first() else {
-        eprintln!("usage: mocktail-launcher --run-plugin <id> [pre_launch|post_exit]");
+        eprintln!("usage: lunartail --run-plugin <id> [pre_launch|post_exit]");
         return glib::ExitCode::FAILURE;
     };
     let hook = args.get(1).map(String::as_str).unwrap_or("pre_launch");
     let cfg = LauncherCfg::load();
     let Some(p) = load_plugins().into_iter().find(|p| &p.manifest.id == id) else {
-        eprintln!("no plugin with id “{id}” in {}", plugins_dir().display());
+        eprintln!("no Cordial plugin with id “{id}”");
         return glib::ExitCode::FAILURE;
     };
-    let perms = effective_perms(&cfg, &p);
-    println!("running “{}” ({hook}) with permissions: {perms:?}", p.manifest.name);
-    match run_plugin(&p, hook, &perms) {
+    let grants = effective_grants(&cfg, &p);
+    println!(
+        "running “{}” ({hook}) with grants: {grants:?}",
+             p.manifest.name
+    );
+    match run_plugin(&p, hook, &grants) {
         Ok(()) => {
             println!("ok");
             glib::ExitCode::SUCCESS

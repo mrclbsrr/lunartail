@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Lunartail
+Comment=GTK4/libadwaita launcher for Mocktail
+Exec=lunartail
+Icon=lunartail
+Terminal=false
+Categories=Game;
+StartupNotify=true

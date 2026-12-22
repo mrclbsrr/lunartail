@@ -1,8 +1,8 @@
 [package]
-name = "mocktail-launcher"
+name = "lunartail"
 version = "0.1.0"
 edition = "2021"
-description = "Small GTK4 launcher for Mocktail: play button, plugins, settings"
+description = "GTK4/libadwaita launcher for Mocktail with sandboxed plugins"
 license = "GPL-3.0-or-later"
 
 [dependencies]

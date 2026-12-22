@@ -26,25 +26,12 @@ pub fn mocktail_config_dir() -> PathBuf {
 
 pub fn launcher_config_path() -> PathBuf {
     xdg("XDG_CONFIG_HOME", ".config")
-        .join("mocktail-launcher")
-        .join("launcher.json")
-}
-
-fn launcher_data_dir() -> PathBuf {
-    xdg("XDG_DATA_HOME", ".local/share").join("mocktail-launcher")
-}
-
-pub fn plugins_dir() -> PathBuf {
-    launcher_data_dir().join("plugins")
-}
-
-/// Private, writable folder for one plugin (mounted at /data in its sandbox).
-pub fn plugin_data_dir(id: &str) -> PathBuf {
-    launcher_data_dir().join("plugin-data").join(id)
+    .join("lunartail")
+    .join("launcher.json")
 }
 
 pub fn state_dir() -> PathBuf {
-    xdg("XDG_STATE_HOME", ".local/state").join("mocktail-launcher")
+    xdg("XDG_STATE_HOME", ".local/state").join("lunartail")
 }
 
 // ---------------------------------------------------------------- launcher config
@@ -79,9 +66,9 @@ impl Default for LauncherCfg {
 impl LauncherCfg {
     pub fn load() -> Self {
         fs::read_to_string(launcher_config_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -105,8 +92,8 @@ pub enum Kind {
 pub fn validate(kind: Kind, text: &str) -> Result<(), String> {
     match kind {
         Kind::Yaml => serde_yaml::from_str::<Yaml>(text)
-            .map(|_| ())
-            .map_err(|e| format!("YAML error: {e}")),
+        .map(|_| ())
+        .map_err(|e| format!("YAML error: {e}")),
         Kind::JsonObject => match serde_json::from_str::<serde_json::Value>(text) {
             Ok(v) if v.is_object() => Ok(()),
             Ok(_) => Err("fflags.json must be a JSON object".into()),
@@ -157,7 +144,7 @@ pub fn collect_leaves(prefix: &mut Vec<String>, v: &Yaml, out: &mut Vec<Leaf>) {
         }
         other => out.push(Leaf {
             path: prefix.clone(),
-            value: other.clone(),
+                          value: other.clone(),
         }),
     }
 }
@@ -214,31 +201,36 @@ pub const META: &[Meta] = &[
         desc: "Renderer. Use opengl if Vulkan doesn't work on your GPU.",
         hint: Some(Hint::Choice(&["direct-vulkan", "opengl", "system", "angle-vulkan"])),
     },
-    Meta {
-        key: "graphics.vsync",
-        desc: "Off gives the lowest input lag but can tear. Auto follows the frame rate limit.",
-        hint: Some(Hint::Choice(&["auto", "on", "off"])),
-    },
-    Meta {
-        key: "graphics.frame_rate_limit",
-        desc: "“display”, “unlimited”, or a number of frames per second.",
-        hint: Some(Hint::TextOrNumber),
-    },
-    Meta {
-        key: "graphics.quality",
-        desc: "A level (1 to 6) to override Roblox's own, or “auto” to leave it to the client.",
-        hint: Some(Hint::TextOrNumber),
-    },
-    Meta {
-        key: "performance.multithreaded_rendering",
-        desc: "Size Roblox's worker queues from every physical CPU core.",
-        hint: None,
-    },
-    Meta {
-        key: "runtime.headless",
-        desc: "Start without a visible window.",
-        hint: None,
-    },
+Meta {
+    key: "graphics.vsync",
+    desc: "Off gives the lowest input lag but can tear. Auto follows the frame rate limit.",
+    hint: Some(Hint::Choice(&["auto", "on", "off"])),
+},
+Meta {
+    key: "graphics.frame_rate_limit",
+    desc: "“display”, “unlimited”, or a number of frames per second.",
+    hint: Some(Hint::TextOrNumber),
+},
+Meta {
+    key: "graphics.quality",
+    desc: "A level (1 to 6) to override Roblox's own, or “auto” to leave it to the client.",
+    hint: Some(Hint::TextOrNumber),
+},
+Meta {
+    key: "performance.gamemode",
+    desc: "Toggle GameMode for this launch.",
+    hint: Some(Hint::Choice(&["off", "on"])),
+},
+Meta {
+    key: "performance.multithreaded_rendering",
+    desc: "Size Roblox's worker queues from every physical CPU core.",
+    hint: None,
+},
+Meta {
+    key: "runtime.headless",
+    desc: "Start without a visible window.",
+    hint: None,
+},
 ];
 
 pub fn meta_for(key: &str) -> Option<&'static Meta> {
@@ -257,18 +249,18 @@ pub fn coerce_json(old: &serde_json::Value, text: &str) -> serde_json::Value {
             _ => J::String(text.to_string()),
         },
         J::Number(_) => text
-            .trim()
-            .parse::<i64>()
-            .map(|n| J::Number(n.into()))
-            .or_else(|_| {
-                text.trim()
-                    .parse::<f64>()
-                    .ok()
-                    .and_then(serde_json::Number::from_f64)
-                    .map(J::Number)
-                    .ok_or(())
-            })
-            .unwrap_or_else(|_| J::String(text.to_string())),
+        .trim()
+        .parse::<i64>()
+        .map(|n| J::Number(n.into()))
+        .or_else(|_| {
+            text.trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(J::Number)
+            .ok_or(())
+        })
+        .unwrap_or_else(|_| J::String(text.to_string())),
         _ => J::String(text.to_string()),
     }
 }

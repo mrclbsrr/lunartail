@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs Mocktail (if missing), the launcher's dependencies, and the launcher.
+# Installs Mocktail (if missing), Lunartail's dependencies, and Lunartail.
 # Run as your normal user; it asks for sudo only where needed.
 #
 #   ./install.sh                 install or update everything
@@ -54,27 +54,30 @@ echo "==> Detected: ${PRETTY_NAME:-unknown} (family: $family)"
 # --- dependencies ------------------------------------------------------------
 case "$family" in
   arch)
-    deps=(gtk4 libadwaita bubblewrap)
+    deps=(gtk4 libadwaita)
     have cargo || deps+=(rust)
     echo "==> Installing dependencies: ${deps[*]}"
     sudo pacman -S --needed "${deps[@]}"
+    if ! have deno; then
+      echo "==> Optional: install 'deno' for Cordial scripted plugins (sudo pacman -S --needed deno)."
+    fi
     ;;
   debian)
-    deps=(build-essential pkg-config libgtk-4-dev libadwaita-1-dev bubblewrap)
+    deps=(build-essential pkg-config libgtk-4-dev libadwaita-1-dev)
     have cargo || deps+=(cargo)
     echo "==> Installing dependencies: ${deps[*]}"
     sudo apt-get update
     sudo apt-get install -y "${deps[@]}"
     ;;
   fedora)
-    deps=(gcc pkgconf-pkg-config gtk4-devel libadwaita-devel bubblewrap)
+    deps=(gcc pkgconf-pkg-config gtk4-devel libadwaita-devel)
     have cargo || deps+=(cargo)
     echo "==> Installing dependencies: ${deps[*]}"
     sudo dnf install -y "${deps[@]}"
     ;;
   *)
     echo "==> Unknown distro. Make sure these are installed (with headers):"
-    echo "    GTK 4, libadwaita 1.4+, bubblewrap, pkg-config, a C compiler and Rust."
+    echo "    GTK 4, libadwaita 1.4+, pkg-config, a C compiler and Rust."
     ;;
 esac
 have cargo || { echo "cargo not found, cannot build the launcher." >&2; exit 1; }
@@ -157,11 +160,15 @@ fi
 # --- launcher ----------------------------------------------------------------
 echo "==> Building the launcher"
 cargo build --release --locked
-install -Dm755 target/release/mocktail-launcher "$HOME/.local/bin/mocktail-launcher"
-install -Dm644 data/mocktail-launcher.desktop "$HOME/.local/share/applications/mocktail-launcher.desktop"
+install -Dm755 target/release/lunartail "$HOME/.local/bin/lunartail"
+install -Dm644 data/lunartail.desktop "$HOME/.local/share/applications/lunartail.desktop"
+rm -f "$HOME/.local/share/applications/mocktail-launcher.desktop"
+if have update-desktop-database; then
+  update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+fi
 
 echo
-echo "Done. Run 'mocktail-launcher' or find it in your app menu."
+echo "Done. Run 'lunartail' or find it in your app menu."
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
   *) echo "Note: ~/.local/bin is not in your PATH; add it, or use the menu entry." ;;
